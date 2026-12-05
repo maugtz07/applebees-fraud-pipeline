@@ -1,8 +1,10 @@
-# Applebee's / RMH Fraud Detection Pipeline
+# Applebee's / RMH Fraud Detection Agent
 
-A Lakeflow Declarative Pipeline in Databricks that turns raw point-of-sale exports into validated tables for spotting unusual discount, tip and void patterns.
+Internal fraud in a restaurant rarely looks like a robbery. It looks like a void here, a discount there, a tip that never gets recorded, repeated over weeks and hidden among millions of checks. Today it is found in monthly audits, after the money is gone.
 
-It was built on 115 days of data from 127 locations (2.1M checks, 28.6M item lines, about 10 GB of JSON). Nothing in the code is tied to that dataset: paths, schema, business rules and quality tolerances all come from the pipeline configuration, so the same code can run on another brand, another period or a larger export with the same structure.
+This project detects it from the point-of-sale data itself. A Lakeflow Declarative Pipeline in Databricks turns raw exports into validated tables, gives every employee and every branch an explainable risk score with a traffic-light color, and replays PIN rules on historical data to show how often the register would have stopped a suspicious action. A dashboard and a Genie agent put the results in front of managers.
+
+It was built on 115 days of data from 127 locations (2.1M checks, 28.6M item lines, about 10 GB of JSON). Nothing in the code is tied to that dataset: paths, schema, business rules, quality tolerances and risk thresholds all come from the pipeline configuration.
 
 ## Repository layout
 
@@ -14,17 +16,20 @@ applebees-fraud-pipeline/
 │   │   └── fraud_detection.job.yml        # job that refreshes the pipeline
 │   └── pipelines/
 │       └── fraud_detection.pipeline.yml   # pipeline definition and configuration
-└── src/
-    └── transformations/
-        ├── bronze/    # raw data as delivered
-        ├── silver/    # clean, flat tables
-        ├── quality/   # quality gate and exceptions
-        └── gold/      # fraud-detection features
+├── src/
+│   └── transformations/
+│       ├── bronze/    # raw data as delivered
+│       ├── silver/    # clean, flat tables
+│       ├── quality/   # quality gate and exceptions
+│       └── gold/      # fraud features, risk score, branch vs. chain, PIN simulation
+└── docs/
+    ├── dashboard.md       # operations dashboard: pages, widgets and SQL
+    └── ai_agent_genie.md  # Genie agent: tables, instructions and sample questions
 ```
 
-`resources/` says how the pipeline and job run. `src/transformations/` holds the logic for every table.
+`resources/` says how the pipeline and job run. `src/transformations/` holds the logic for every table. `docs/` explains the two tools managers use on top of the tables.
 
-## How the pipeline works
+## How it works
 
 ```
 raw JSON files (Volume)
@@ -41,18 +46,73 @@ quality  quality_gate  ──  a hard rule fails → the update stops, gold is n
          quality_exceptions
       │
       ▼
-gold     ticket_features · emp_discount_vs_location
-         emp_tip_vs_location · emp_voids_vs_location
+gold     ticket_features
+         emp_discount_vs_location · emp_tip_vs_location · emp_voids_vs_location
+         employee_risk_score · branch_vs_chain
+         pin_simulation_daily · pin_simulation_summary
+      │
+      ▼
+         Operations dashboard · Genie agent
 ```
 
-Databricks works out the order from the code: each table reads the tables it needs and the pipeline graph is drawn from those reads. Gold reads `quality_gate`, so gold only refreshes when the hard quality rules pass.
+Databricks works out the order from the code: each table reads the tables it needs and the pipeline graph is drawn from those reads. Every gold table reads `quality_gate`, so gold only refreshes when the hard quality rules pass.
 
-**Modeling decisions**
+## The solution
+
+### Risk score and traffic light (`gold_employee_risk_score`)
+
+Every employee with at least 100 checks is compared with the employees of their own location on four metrics: share of checks with a discount, voids per 100 checks, share of card payments with a tip, and share of tips that are about 10%.
+
+Three detection methods feed the score:
+
+| Method | How it works |
+| --- | --- |
+| Peer comparison | each metric is compared with the median of the employee's own location |
+| Anomaly model | a robust z-score per metric: (value − location median) / (1.4826 × MAD). Median and MAD are not pulled by extreme values, so one outlier cannot hide another |
+| Fixed rule | approving at least 50% of one's own discounts (10 uses or more) is flagged regardless of peers |
+
+| Color | Meaning | Recommended action |
+| --- | --- | --- |
+| RED | a fixed rule is broken or one metric has z ≥ 3.5 | manager review this week; PIN rules active |
+| YELLOW | one metric has z ≥ 2 | watch in the daily audit report; surprise cash count if it repeats |
+| GREEN | in line with peers | no action |
+| NOT RANKED | the location has fewer than 8 comparable employees | compare with the chain instead |
+
+`RiskScore` (0–100) adds 5 points per z unit on each metric (at most 25 per metric) and 25 points for the fixed rule. `RiskReasons` explains every color in plain words, for example *"Discounts on 89.8% of checks vs. 13.1% at the location"*. `PriorityRank` orders the review list.
+
+### Branch vs. chain (`gold_branch_vs_chain`)
+
+Comparing employees with their own branch finds nothing when the whole branch behaves the same way. This table compares every branch with the median branch of the chain on discount depth (% of list price), discount frequency, voids per 100 checks and tip frequency, with the same robust z-score, color and reasons.
+
+### PIN rules replayed on history (`gold_pin_simulation_daily`, `gold_pin_simulation_summary`)
+
+Before any rule is switched on in the register, the pipeline replays it on the historical data. Counters use the operating day (`BusinessDate`), so night shifts do not reset at midnight.
+
+| Rule | Simulated as |
+| --- | --- |
+| Void rule | the first 2 voids of an employee's day are allowed; each further void needs the server's and the manager's PIN |
+| Discount limit | a check whose discounts exceed 50% of its list price needs the manager's PIN |
+| Team rule | an employee with 10+ checks in the day whose discount rate is 2× the rest of the team's gets a manager alert |
+
+The summary shows, per branch, how many PIN requests each rule would have produced per day and per 100 checks, which is how the thresholds are calibrated. Discount times are not in the source data, so the team rule is evaluated per day.
+
+### Audit trail (design)
+
+The proposal includes a tamper-evident log of every action on a check (open, discount, tip, close), each record linked to the previous one so that editing history breaks the chain. The source data has no action-level timestamps for discounts and tips, so this is a design for the point-of-sale integration and is not simulated here.
+
+### Dashboard and agent
+
+- **Operations dashboard**: counters by color, the ranked review list with reasons, branches vs. chain and PIN simulation. See [`docs/dashboard.md`](docs/dashboard.md).
+- **Genie agent**: managers ask "Why was this branch flagged?" and get an answer from the gold tables, in plain words. See [`docs/ai_agent_genie.md`](docs/ai_agent_genie.md).
+
+## Modeling decisions
 
 - Every check-level table uses the key `LocationId + BusinessDate + CheckId`. The source `Id` repeats across locations and days, so it can't be used alone.
 - Silver never deletes rows. Unusual records are flagged (`HasItems`, `IsNegativeSoldPrice`, `IsSelfApproved`, ...) and counted by expectations.
 - The source stores tips as negative `Gratuity`. Silver adds `TipAmount = ABS(Gratuity)` and `BillAmount = Amount - TipAmount`, and keeps the original column.
+- Cash payments never record a tip, so tip metrics use card payments of $10 or more only. Under $10, a $3 tip on a $5 check is already 60%.
 - Check-level and item-level discounts live in one table with a `Level` column, so they add up without double counting.
+- PUNCHHOLO and GC BONUS (loyalty and gift-card programs) are treated as automatic discounts, not as discounts without a manager. This is inferred from the names and should be confirmed with Operations.
 - Bronze keeps `_source_file` and `_ingested_at` on every row, so any number can be traced back to its file.
 
 ## Data quality
@@ -65,6 +125,7 @@ Quality is enforced with pipeline expectations. Results for every run appear in 
 | --- | --- |
 | `check_key_is_unique` | no two checks share the composite key |
 | `no_*_lost` | silver has exactly as many checks, items, voids, discounts, payments and taxes as the arrays in bronze |
+| `check_totals_complete` | the check totals table covers every check before reconciliation is measured |
 | `reconciliation_within_tolerance` | the share of checks where payments + gratuity ≠ items + tax − check discount stays under `dq_max_pct_unreconciled_checks` |
 | key columns not null | enforced on every silver fact table |
 
@@ -89,6 +150,7 @@ The first version of this project used fixed counts from the exploratory analysi
 1. In Databricks, create a Git folder from this repository (Workspace → Create → Git folder).
 2. Open the folder, open the deployments panel and click **Deploy**. Alternatively, with the Databricks CLI: `databricks bundle deploy`.
 3. Run the job `applebees_fraud_detection_job`, or the pipeline `applebees_fraud_detection` directly.
+4. Build the dashboard and the Genie space from the guides in `docs/`.
 
 **Option B, from the UI**
 
@@ -110,7 +172,7 @@ Each source file holds a full day of checks as a single ~90 MB line of JSON. Ser
 
 On larger compute these can be relaxed. Auto Loader keeps its progress, so if a run stops halfway, the next run continues from the last file it finished.
 
-When the pipeline is created for the first time, a table can read an empty version of a table created in that same run. If a first run fails with `TABLE_DOES_NOT_EXIST` on a `__materialization_...` table, or a gold table comes out empty, run the pipeline once more.
+When a table is created for the first time, a table that reads it in the same run can see an empty version. If a run fails with `TABLE_DOES_NOT_EXIST` on a `__materialization_...` table, or a new gold table comes out empty, run the pipeline once more.
 
 ## Using it with another dataset
 
@@ -129,6 +191,11 @@ The input has to follow the same export format: one JSON record per check with t
 | `min_checks_per_employee` | minimum checks before an employee is compared | `100` |
 | `min_employees_per_location` | minimum employees for a location to be ranked | `8` |
 | `tip_min_bill` | smallest bill used in tip percentages | `10` |
+| `risk_yellow_z`, `risk_red_z` | robust z-score for yellow and red | `2.0`, `3.5` |
+| `risk_self_approval_pct`, `risk_self_approval_min_uses` | fixed self-approval rule | `50`, `10` |
+| `pin_void_free_per_day` | voids allowed per employee and day before a PIN is needed | `2` |
+| `pin_discount_limit_pct` | discount share of list price that needs a manager PIN | `50` |
+| `pin_team_multiplier`, `pin_team_min_checks` | team rule: rate vs. the rest of the team, minimum checks in the day | `2`, `10` |
 
 Point `catalog`/`schema` in `databricks.yml` at a new schema to keep each dataset's tables apart. New files dropped into the same folder are picked up on the next run without reprocessing the old ones.
 
@@ -143,5 +210,6 @@ Point `catalog`/`schema` in `databricks.yml` at a new schema to keep each datase
 | Tips | $8,834,790 |
 | Checks that don't reconcile | 78 (0.004%) |
 | Self-approved discounts | 661 (0.13%) |
+| Quality gate | all hard rules pass |
 
-The gold tables mark employees whose behavior is far from their own location's median. They are candidates for review, not accusations.
+The risk score marks employees and branches whose behavior is far from their peers. They are candidates for review, not accusations.
