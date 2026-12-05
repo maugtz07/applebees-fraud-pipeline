@@ -44,14 +44,17 @@ resources:
         min_employees_per_location: "8"
         tip_min_bill: "10"
 
-        # Risk score and traffic light (robust z-scores vs. the employee's own location)
-        risk_yellow_z: "2.0"
-        risk_red_z: "3.5"
+        # Risk score and traffic light (robust z-scores vs. the employee's own location).
+        # Calibrated so that red is about 3% of employees and yellow about 5%.
+        risk_yellow_z: "5.0"
+        risk_red_z: "10.0"
         risk_self_approval_pct: "50"
         risk_self_approval_min_uses: "10"
+        branch_yellow_z: "2.0"
+        branch_red_z: "3.5"
 
-        # PIN rules replayed on historical data
-        pin_void_free_per_day: "2"
-        pin_discount_limit_pct: "50"
+        # PIN rules replayed on historical data (calibrated to about 3 PIN requests per branch per day)
+        pin_void_free_per_day: "8"
+        pin_discount_limit_usd: "50"
         pin_team_multiplier: "2"
         pin_team_min_checks: "10"

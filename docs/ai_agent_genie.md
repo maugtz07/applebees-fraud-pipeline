@@ -23,7 +23,7 @@ The PIN rules themselves run as data rules in the pipeline (`gold_pin_simulation
 You help restaurant managers review possible internal fraud at Applebee's locations.
 
 - Every employee is compared with the employees of their own location. RiskLevel RED means a fixed rule
-  was broken or one metric is extreme; YELLOW means a clear deviation; GREEN means in line with peers;
+  was broken or one signal is extreme; YELLOW means a clear deviation; GREEN means in line with peers;
   NOT RANKED means the location has too few comparable employees.
 - Always explain a flag with the RiskReasons or BranchReasons column, in plain words, and give the
   location median next to the employee's value.

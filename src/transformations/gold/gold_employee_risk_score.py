@@ -8,9 +8,16 @@ Three detection methods feed the score:
                         so one outlier cannot hide another.
   3. Fixed rules      - self-approving most of one's own discounts is flagged regardless of peers.
 
+The two tip metrics (how often a tip is recorded, and how often it is about 10%) usually move
+together, so they count as one tip signal: the larger of the two z-scores.
+
 Colors:
-  RED     - a fixed rule is broken, or one metric is extreme (z >= risk_red_z)
-  YELLOW  - one metric clearly deviates from peers (z >= risk_yellow_z)
+  RED     - a fixed rule is broken, or one signal is extreme (z >= risk_red_z)
+  YELLOW  - one signal clearly deviates from peers (z >= risk_yellow_z)
+
+Restaurant data has long tails: many unusual values are normal. The default thresholds were
+calibrated on the historical data so that red is about 3% of employees and yellow about 5%,
+an amount managers can review.
   GREEN   - in line with peers
   NOT RANKED - the location has too few comparable employees
 
@@ -29,12 +36,12 @@ def conf(key, default=None):
 
 
 EMP_KEY = ["LocationId", "EmployeeId"]
-YELLOW_Z = float(conf("risk_yellow_z", "2.0"))
-RED_Z = float(conf("risk_red_z", "3.5"))
+YELLOW_Z = float(conf("risk_yellow_z", "5.0"))
+RED_Z = float(conf("risk_red_z", "10.0"))
 SELF_APPROVAL_PCT = float(conf("risk_self_approval_pct", "50"))
 SELF_APPROVAL_MIN_USES = int(conf("risk_self_approval_min_uses", "10"))
-POINTS_PER_Z = 5      # each z unit adds 5 points
-MAX_Z_COUNTED = 5     # a single metric adds at most 25 points
+POINTS_PER_Z = 2.5    # each z unit adds 2.5 points
+MAX_Z_COUNTED = 10    # a single signal adds at most 25 points
 SELF_APPROVAL_POINTS = 25
 
 
@@ -69,8 +76,8 @@ def add_robust_z(df, metric, z_name, median_name, floor, higher_is_riskier=True)
     )
 
 
-def points(z_col):
-    return F.least(F.greatest(F.coalesce(F.col(z_col), F.lit(0.0)), F.lit(0.0)), F.lit(float(MAX_Z_COUNTED))) * POINTS_PER_Z
+def points(z):
+    return F.least(F.greatest(F.coalesce(z, F.lit(0.0)), F.lit(0.0)), F.lit(float(MAX_Z_COUNTED))) * POINTS_PER_Z
 
 
 @dp.materialized_view(
@@ -102,7 +109,8 @@ def gold_employee_risk_score():
         (F.coalesce(F.col("PctSelfApprovedDiscounts"), F.lit(0.0)) >= SELF_APPROVAL_PCT)
         & (F.coalesce(F.col("SelfApprovedUses"), F.lit(0)) >= SELF_APPROVAL_MIN_USES)
     )
-    z_cols = ["ZDiscount", "ZVoids", "ZTipFrequency", "ZTipNear10"]
+    base = base.withColumn("ZTip", F.greatest(F.col("ZTipFrequency"), F.col("ZTipNear10")))
+    z_cols = ["ZDiscount", "ZVoids", "ZTip"]
     max_z = F.greatest(*[F.coalesce(F.col(z), F.lit(0.0)) for z in z_cols])
 
     reasons = F.concat_ws(
@@ -129,11 +137,10 @@ def gold_employee_risk_score():
         .when(max_z < YELLOW_Z, F.lit(None).cast("string"))
         .when(F.coalesce(F.col("ZDiscount"), F.lit(0.0)) == max_z, F.lit("Discounts"))
         .when(F.coalesce(F.col("ZVoids"), F.lit(0.0)) == max_z, F.lit("Voids"))
-        .when(F.coalesce(F.col("ZTipFrequency"), F.lit(0.0)) == max_z, F.lit("Tip frequency"))
-        .otherwise(F.lit("Tips near 10%"))
+        .otherwise(F.lit("Tips"))
     )
 
-    raw_score = sum(points(z) for z in z_cols) + F.when(self_approval, F.lit(float(SELF_APPROVAL_POINTS))).otherwise(F.lit(0.0))
+    raw_score = sum(points(F.col(z)) for z in z_cols) + F.when(self_approval, F.lit(float(SELF_APPROVAL_POINTS))).otherwise(F.lit(0.0))
 
     scored = (
         base

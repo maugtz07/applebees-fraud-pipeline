@@ -71,14 +71,28 @@ Three detection methods feed the score:
 | Anomaly model | a robust z-score per metric: (value − location median) / (1.4826 × MAD). Median and MAD are not pulled by extreme values, so one outlier cannot hide another |
 | Fixed rule | approving at least 50% of one's own discounts (10 uses or more) is flagged regardless of peers |
 
+The two tip metrics usually move together, so they count as one tip signal (the larger of the two z-scores). That leaves three signals: discounts, voids and tips.
+
 | Color | Meaning | Recommended action |
 | --- | --- | --- |
-| RED | a fixed rule is broken or one metric has z ≥ 3.5 | manager review this week; PIN rules active |
-| YELLOW | one metric has z ≥ 2 | watch in the daily audit report; surprise cash count if it repeats |
+| RED | a fixed rule is broken or one signal has z ≥ 10 | manager review this week; PIN rules active |
+| YELLOW | one signal has z ≥ 5 | watch in the daily audit report; surprise cash count if it repeats |
 | GREEN | in line with peers | no action |
 | NOT RANKED | the location has fewer than 8 comparable employees | compare with the chain instead |
 
-`RiskScore` (0–100) adds 5 points per z unit on each metric (at most 25 per metric) and 25 points for the fixed rule. `RiskReasons` explains every color in plain words, for example *"Discounts on 89.8% of checks vs. 13.1% at the location"*. `PriorityRank` orders the review list.
+`RiskScore` (0–100) adds 2.5 points per z unit on each signal (at most 25 per signal) and 25 points for the fixed rule. `RiskReasons` explains every color in plain words, for example *"Discounts on 89.8% of checks vs. 13.1% at the location"*. `PriorityRank` orders the review list.
+
+**Calibration.** Restaurant data has long tails: many unusual values are normal. With textbook thresholds (z ≥ 2 and z ≥ 3.5) the first run flagged 26% of employees, more than any manager can review. The thresholds were raised until the review list was manageable:
+
+| Threshold (z) | Employees flagged | Share |
+| --- | --- | --- |
+| 2 | 681 | 26.4% |
+| 3 | 393 | 15.3% |
+| 5 | 205 | 8.0% |
+| 8 | 94 | 3.6% |
+| 10 | 68 | 2.6% |
+
+With yellow at 5 and red at 10, about 68 employees are red (about one per two branches) and 137 more are yellow. Self-approval cases are red at any threshold.
 
 ### Branch vs. chain (`gold_branch_vs_chain`)
 
@@ -90,11 +104,28 @@ Before any rule is switched on in the register, the pipeline replays it on the h
 
 | Rule | Simulated as |
 | --- | --- |
-| Void rule | the first 2 voids of an employee's day are allowed; each further void needs the server's and the manager's PIN |
-| Discount limit | a check whose discounts exceed 50% of its list price needs the manager's PIN |
+| Void rule | the first 8 voids of an employee's day are allowed; each further void needs the server's and the manager's PIN |
+| Discount limit | a check with more than $50 of discounts needs the manager's PIN |
 | Team rule | an employee with 10+ checks in the day whose discount rate is 2× the rest of the team's gets a manager alert |
 
-The summary shows, per branch, how many PIN requests each rule would have produced per day and per 100 checks, which is how the thresholds are calibrated. Discount times are not in the source data, so the team rule is evaluated per day.
+The summary shows, per branch, how many PIN requests each rule would have produced per day and per 100 checks, which is how the thresholds were calibrated. The first proposal (PIN from the 3rd void of the day, and for discounts above 50% of list price) would have stopped the register about 14 times per branch per day:
+
+| Voids allowed per day | PIN requests per branch per day | Employee-days affected |
+| --- | --- | --- |
+| 2 | 7.53 | 17.8% |
+| 3 | 6.17 | 13.9% |
+| 5 | 4.27 | 8.4% |
+| 8 | 2.69 | 4.7% |
+| 10 | 2.03 | 3.2% |
+
+| Discount limit | PIN requests per branch per day |
+| --- | --- |
+| above 50% of list price | 6.32 |
+| above $20 | 2.35 |
+| above $30 | 0.99 |
+| above $50 | 0.26 |
+
+With 8 voids and a $50 limit, the register asks for about 3 PINs per branch per day. Discount times are not in the source data, so the team rule is evaluated per day.
 
 ### Audit trail (design)
 
@@ -191,10 +222,11 @@ The input has to follow the same export format: one JSON record per check with t
 | `min_checks_per_employee` | minimum checks before an employee is compared | `100` |
 | `min_employees_per_location` | minimum employees for a location to be ranked | `8` |
 | `tip_min_bill` | smallest bill used in tip percentages | `10` |
-| `risk_yellow_z`, `risk_red_z` | robust z-score for yellow and red | `2.0`, `3.5` |
+| `risk_yellow_z`, `risk_red_z` | robust z-score for yellow and red (employees) | `5.0`, `10.0` |
+| `branch_yellow_z`, `branch_red_z` | robust z-score for yellow and red (branches vs. chain) | `2.0`, `3.5` |
 | `risk_self_approval_pct`, `risk_self_approval_min_uses` | fixed self-approval rule | `50`, `10` |
-| `pin_void_free_per_day` | voids allowed per employee and day before a PIN is needed | `2` |
-| `pin_discount_limit_pct` | discount share of list price that needs a manager PIN | `50` |
+| `pin_void_free_per_day` | voids allowed per employee and day before a PIN is needed | `8` |
+| `pin_discount_limit_usd` | discount amount on one check that needs a manager PIN | `50` |
 | `pin_team_multiplier`, `pin_team_min_checks` | team rule: rate vs. the rest of the team, minimum checks in the day | `2`, `10` |
 
 Point `catalog`/`schema` in `databricks.yml` at a new schema to keep each dataset's tables apart. New files dropped into the same folder are picked up on the next run without reprocessing the old ones.
