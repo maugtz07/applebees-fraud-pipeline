@@ -8,11 +8,15 @@ reset at midnight. Every threshold comes from the pipeline configuration.
 Rules simulated
   1. Void rule       - the first `pin_void_free_per_day` voids of an employee's day are allowed;
                        each further void needs the server's and the manager's PIN.
-  2. Discount limit  - a check whose discounts exceed `pin_discount_limit_pct` of its list price
+  2. Discount limit  - a check with more than `pin_discount_limit_usd` dollars of discounts
                        needs the manager's PIN.
   3. Team rule       - an employee with at least `pin_team_min_checks` checks in the day whose
                        discount rate is `pin_team_multiplier` times the rest of the team's triggers
                        a manager alert for that day.
+
+The defaults were calibrated on the historical data: allowing 8 voids per employee and day and
+a $50 discount limit gives about 3 PIN requests per branch per day. The first proposal (2 voids,
+50% of list price) would have asked for about 14.
 
 Discount times are not recorded in the source data, so the team rule is evaluated per day,
 not at the exact moment the alert would fire.
@@ -29,8 +33,8 @@ def conf(key, default=None):
 
 
 DAY_KEY = ["LocationId", "EmployeeId", "BusinessDate"]
-VOID_FREE_PER_DAY = int(conf("pin_void_free_per_day", "2"))
-DISCOUNT_LIMIT_PCT = float(conf("pin_discount_limit_pct", "50"))
+VOID_FREE_PER_DAY = int(conf("pin_void_free_per_day", "8"))
+DISCOUNT_LIMIT_USD = float(conf("pin_discount_limit_usd", "50"))
 TEAM_MULTIPLIER = float(conf("pin_team_multiplier", "2"))
 TEAM_MIN_CHECKS = int(conf("pin_team_min_checks", "10"))
 
@@ -56,7 +60,7 @@ def gold_pin_simulation_daily():
         .withColumn("EmployeeId", F.col("CheckOwnerEmployeeId"))
         .withColumn(
             "IsAboveDiscountLimit",
-            (F.col("GrossSales") > 0) & (100 * F.col("DiscountAmount") / F.col("GrossSales") > DISCOUNT_LIMIT_PCT),
+            F.col("DiscountAmount") > DISCOUNT_LIMIT_USD,
         )
         .groupBy(*DAY_KEY)
         .agg(

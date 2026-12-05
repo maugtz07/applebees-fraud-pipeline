@@ -17,8 +17,8 @@ def conf(key, default=None):
     return value
 
 
-YELLOW_Z = float(conf("risk_yellow_z", "2.0"))
-RED_Z = float(conf("risk_red_z", "3.5"))
+YELLOW_Z = float(conf("branch_yellow_z", "2.0"))
+RED_Z = float(conf("branch_red_z", "3.5"))
 TIP_MIN_BILL = float(conf("tip_min_bill", "10"))
 
 
